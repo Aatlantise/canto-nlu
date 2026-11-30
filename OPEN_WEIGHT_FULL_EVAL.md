@@ -13,8 +13,11 @@ Models:
 - `google/gemma-3-12b-it`
 - `meta-llama/Llama-3.1-8B-Instruct`
 
-All runs use local Hugging Face inference, greedy decoding, and 4-bit NF4
-quantization. Invalid structured outputs are retained and counted as incorrect.
+The evaluator supports two execution backends: direct in-process Hugging Face
+inference (`local`) and a locally hosted OpenAI-compatible HTTP server
+(`openai-compatible`). In both cases the open-weight checkpoints run on the
+user's own hardware; no external inference provider is required. Invalid
+structured outputs are retained and counted as incorrect.
 
 | Task | Input | Expected rows | Output stem |
 |---|---|---:|---|
@@ -55,9 +58,10 @@ allowed label. POS/DEPS parsing is intentionally strict: malformed JSON, unknown
 labels, and sequence-length mismatches are recorded as invalid and counted as
 incorrect.
 
-## 1. Create the environment
+## 1. Create the client environment
 
-The dependency file records the package versions used for the completed run.
+The dependency file records the packages needed for direct Transformers
+inference. The API client uses only the Python standard library.
 
 ```bash
 python -m venv .venv
@@ -68,7 +72,7 @@ hf auth login
 ```
 
 Gemma and Llama require accepted Hugging Face licenses. Confirm that the account
-can download both gated checkpoints before submitting jobs.
+which starts the model server can download both gated checkpoints.
 
 ## 2. Export the full NLI test
 
@@ -81,23 +85,83 @@ This creates ignored local files `data/nli/full_test.jsonl` and
 row counts, label counts, and SHA-256. Do not substitute the 100-row
 `sample_nli.jsonl` file.
 
-## 3. Run the evaluations
+## 3. Choose an inference backend
+
+### Option A: locally hosted API
+
+This is an API-based evaluation, but not a third-party or cloud inference API.
+The checkpoint is loaded by a server on the local machine or Slurm GPU node, and
+`evaluate_llm.py` sends prompts to that server over HTTP. The dataset, prompts,
+model weights, and outputs remain on the user's system.
+
+For example, vLLM exposes an OpenAI-compatible Chat Completions endpoint:
+
+```bash
+vllm serve Qwen/Qwen2.5-7B-Instruct \
+  --host 127.0.0.1 \
+  --port 8000 \
+  --dtype auto \
+  --generation-config vllm
+```
+
+Run the server in a GPU allocation and keep it running while the evaluator is
+active. Authentication is optional for a loopback-only endpoint. If the server
+uses an API key, set it in the client environment instead of putting it on the
+command line:
+
+```bash
+export OPENAI_API_KEY='<local-server-key>'
+```
+
+Quantization, dtype, model revision, chat template, and vLLM version are
+server-side settings. They are not controlled by `evaluate_llm.py`. For a final
+reproducible run, record them in a JSON file, for example:
+
+```json
+{
+  "implementation": "vllm",
+  "version": "<installed-vllm-version>",
+  "model_revision": "<commit-or-tag>",
+  "quantization": "<server-quantization-setting>",
+  "compute_dtype": "<server-dtype>",
+  "launch_command": "vllm serve ..."
+}
+```
+
+Then pass that file with `--api-server-metadata`. Its contents and SHA-256 are
+copied into the run metadata. Credentials must not be included in this file.
+
+The server should be bound to `127.0.0.1` unless remote access is genuinely
+needed. If the evaluator and server run on different nodes, use the cluster's
+private address and its required access controls; do not expose an unauthenticated
+endpoint to the public internet.
+
+### Option B: direct Transformers inference
+
+The original path remains available for environments where running a separate
+server is inconvenient. With the default `--backend local`, the evaluator loads
+the checkpoint directly. `--load-in-4bit` selects 4-bit NF4 double quantization
+for this backend only.
+
+## 4. Run the evaluations
 
 `evaluate_llm.py` is the only evaluation entry point. Run it once for each model
 and task combination in the scope tables above. For example:
 
 ```bash
-# Qwen NLI
+# Qwen NLI through a locally hosted OpenAI-compatible API
 python evaluate_llm.py \
   --task nli \
   --model Qwen/Qwen2.5-7B-Instruct \
+  --backend openai-compatible \
+  --api-base-url http://127.0.0.1:8000/v1 \
+  --api-server-metadata qwen-server.json \
   --data data/nli/full_test.jsonl \
   --expected-samples 13202 \
   --output results/open_weight_full/qwen2.5-7b/nli.jsonl \
-  --load-in-4bit \
   --resume
 
-# Gemma full prompted LAJ
+# Gemma full prompted LAJ using direct Transformers inference
 python evaluate_llm.py \
   --task laj \
   --model google/gemma-3-12b-it \
@@ -112,6 +176,13 @@ Use the same command template for the other model IDs, task inputs, expected row
 counts, and output stems listed above. The commands are scheduler-independent;
 users may submit them through their own cluster or process manager.
 
+For the API backend, `--model` records the intended checkpoint. If the server
+exposes it under a different name, pass that request name separately with
+`--api-model`. `--api-base-url` may be either the `/v1` base URL or the complete
+`/v1/chat/completions` URL. The evaluator uses greedy requests
+(`temperature=0`), sends the configured seed and token limit, retries transient
+HTTP failures, and never writes the API key to an artifact.
+
 The generated artifacts are:
 
 ```text
@@ -120,16 +191,17 @@ results/open_weight_full/<model-key>/<output-stem>.run.json
 results/open_weight_full/<model-key>/<output-stem>.summary.json
 ```
 
-## 4. Resume interrupted runs
+## 5. Resume interrupted runs
 
 Rerun the same command with `--resume`. The evaluator validates the saved model,
 task, input hash, expected sample count, and inference settings before skipping
 completed IDs.
 
 Do not reuse an output file after changing its model, dataset, prompt, or
-quantization settings.
+backend or inference settings. Changing the server configuration requires a new
+output file and updated server metadata.
 
-## 5. Check completion
+## 6. Check completion
 
 Completeness checks are built into `evaluate_llm.py`. `--expected-samples` rejects
 a partial input before model loading. Prediction IDs must be unique, resume data

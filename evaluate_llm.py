@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Zero-shot local evaluation of open-weight LMs on seven CantoNLU tasks."""
+"""Zero-shot evaluation of open-weight LMs on seven CantoNLU tasks."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
+import os
 import random
 import re
 import time
+import urllib.error
+import urllib.request
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -43,6 +46,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--task", choices=tuple(DEFAULT_DATA), required=True)
     parser.add_argument("--model", required=True, help="HF model ID/path or API model name")
+    parser.add_argument(
+        "--backend",
+        choices=("local", "openai-compatible"),
+        default="local",
+        help="Use in-process Transformers or an OpenAI-compatible HTTP server",
+    )
     parser.add_argument("--data", type=Path, help="Defaults to the task test file under data/")
     parser.add_argument("--output", type=Path, required=True, help="Prediction JSONL path")
     parser.add_argument("--max-samples", type=int)
@@ -60,6 +69,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--load-in-4bit", action="store_true")
     parser.add_argument("--trust-remote-code", action="store_true")
+    parser.add_argument(
+        "--api-base-url",
+        default="http://127.0.0.1:8000/v1",
+        help="Base URL used by the openai-compatible backend",
+    )
+    parser.add_argument(
+        "--api-model",
+        help="Model name exposed by the server; defaults to --model",
+    )
+    parser.add_argument(
+        "--api-key-env",
+        default="OPENAI_API_KEY",
+        help="Environment variable containing the API key; never saved to artifacts",
+    )
+    parser.add_argument("--api-timeout", type=float, default=300.0)
+    parser.add_argument("--api-max-retries", type=int, default=3)
+    parser.add_argument(
+        "--api-server-metadata",
+        type=Path,
+        help="Optional JSON file describing the local server for reproducibility",
+    )
     parser.add_argument("--resume", action="store_true")
     return parser.parse_args()
 
@@ -321,6 +351,55 @@ def generate_local(state: dict[str, Any], prompt: str, args: argparse.Namespace)
     return decode(generated, skip_special_tokens=True).strip()
 
 
+def api_endpoint(base_url: str) -> str:
+    """Return the Chat Completions endpoint for an OpenAI-compatible base URL."""
+    base = base_url.rstrip("/")
+    return base if base.endswith("/chat/completions") else base + "/chat/completions"
+
+
+def generate_openai_compatible(prompt: str, args: argparse.Namespace) -> str:
+    """Generate through a local or private OpenAI-compatible HTTP endpoint."""
+    payload = {
+        "model": args.api_model or args.model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0,
+        "max_tokens": args.max_new_tokens,
+        "seed": args.seed,
+    }
+    headers = {"Content-Type": "application/json"}
+    api_key = os.environ.get(args.api_key_env)
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(
+        api_endpoint(args.api_base_url),
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    retryable_statuses = {408, 409, 429, 500, 502, 503, 504}
+    for attempt in range(args.api_max_retries + 1):
+        try:
+            with urllib.request.urlopen(request, timeout=args.api_timeout) as response:
+                body = json.load(response)
+            content = body["choices"][0]["message"]["content"]
+            if not isinstance(content, str):
+                raise ValueError("response content is not a string")
+            return content.strip()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            if exc.code not in retryable_statuses or attempt == args.api_max_retries:
+                raise RuntimeError(
+                    f"API request failed with HTTP {exc.code}: {detail[:1000]}"
+                ) from exc
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if attempt == args.api_max_retries:
+                raise RuntimeError(f"API request failed after retries: {exc}") from exc
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise RuntimeError(f"Malformed Chat Completions response: {exc}") from exc
+        time.sleep(min(2 ** attempt, 8))
+    raise AssertionError("unreachable")
+
+
 def classification_metrics(records: list[dict[str, Any]], labels: tuple[str, ...]) -> dict[str, Any]:
     correct = sum(row["prediction"] == row["gold"] for row in records)
     f1_values = []
@@ -427,10 +506,24 @@ def prepare_run_metadata(
     args: argparse.Namespace, data_path: Path, data_sha256: str
 ) -> Path:
     run_path = args.output.with_suffix(".run.json")
+    server_metadata = None
+    server_metadata_sha256 = None
+    if args.api_server_metadata:
+        try:
+            server_metadata = json.loads(
+                args.api_server_metadata.read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(
+                f"Cannot read --api-server-metadata: {exc}"
+            ) from exc
+        if not isinstance(server_metadata, dict):
+            raise SystemExit("--api-server-metadata must contain one JSON object")
+        server_metadata_sha256 = sha256_file(args.api_server_metadata)
     config = {
         "task": args.task,
         "model": args.model,
-        "backend": "local",
+        "backend": args.backend,
         "data": str(data_path),
         "data_sha256": data_sha256,
         "expected_samples": args.expected_samples,
@@ -440,6 +533,15 @@ def prepare_run_metadata(
         "load_in_4bit": args.load_in_4bit,
         "trust_remote_code": args.trust_remote_code,
     }
+    if args.backend == "openai-compatible":
+        config.update({
+            "api_base_url": args.api_base_url.rstrip("/"),
+            "api_model": args.api_model or args.model,
+            "api_timeout": args.api_timeout,
+            "api_max_retries": args.api_max_retries,
+            "api_server_metadata": server_metadata,
+            "api_server_metadata_sha256": server_metadata_sha256,
+        })
     if args.resume and args.output.exists():
         if not run_path.exists():
             raise SystemExit(
@@ -469,6 +571,19 @@ def main() -> None:
         raise SystemExit("--max-samples must be positive")
     if args.max_new_tokens is None:
         args.max_new_tokens = 512 if args.task in ("pos", "deps") else 16
+    if args.api_timeout <= 0:
+        raise SystemExit("--api-timeout must be positive")
+    if args.api_max_retries < 0:
+        raise SystemExit("--api-max-retries cannot be negative")
+    if args.backend == "openai-compatible" and (
+        args.load_in_4bit or args.trust_remote_code
+    ):
+        raise SystemExit(
+            "--load-in-4bit and --trust-remote-code configure in-process loading. "
+            "For an API backend, configure these options on the model server."
+        )
+    if args.backend == "local" and args.api_server_metadata:
+        raise SystemExit("--api-server-metadata is only valid with the API backend")
     random.seed(args.seed)
     data_path = args.data or DEFAULT_DATA[args.task]
     rows = read_rows(data_path, args.task, args.max_samples)
@@ -497,7 +612,7 @@ def main() -> None:
             )
     mode = "a" if args.resume and args.output.exists() else "w"
 
-    state = load_local_model(args)
+    state = load_local_model(args) if args.backend == "local" else None
 
     started = time.perf_counter()
     generated = 0
@@ -507,7 +622,10 @@ def main() -> None:
                 continue
             prompt = build_prompt(row, args.task, dep_labels)
             sample_started = time.perf_counter()
-            answer = generate_local(state, prompt, args)
+            if args.backend == "local":
+                answer = generate_local(state, prompt, args)
+            else:
+                answer = generate_openai_compatible(prompt, args)
             prediction, parse_status = parse_prediction(
                 answer, args.task, len(row.get("tokens", [])) or None
             )
@@ -529,12 +647,11 @@ def main() -> None:
     summary = {
         "task": args.task,
         "model": args.model,
-        "backend": "local",
+        "backend": args.backend,
         "data": str(data_path),
         "data_sha256": data_sha256,
         "expected_samples": args.expected_samples,
         "setting": "zero-shot-greedy",
-        "load_in_4bit": args.load_in_4bit,
         "seed": args.seed,
         "samples_generated_this_invocation": generated,
         "wall_time_seconds_this_invocation": time.perf_counter() - started,
@@ -542,6 +659,17 @@ def main() -> None:
         "run_metadata": str(run_path),
         **summarize(selected, args.task),
     }
+    if args.backend == "local":
+        summary["load_in_4bit"] = args.load_in_4bit
+    else:
+        summary.update({
+            "api_model": args.api_model or args.model,
+            "api_base_url": args.api_base_url.rstrip("/"),
+            "api_server_metadata_sha256": (
+                sha256_file(args.api_server_metadata)
+                if args.api_server_metadata else None
+            ),
+        })
     summary_path = args.output.with_suffix(".summary.json")
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2))
