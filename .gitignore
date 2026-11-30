@@ -13,3 +13,5 @@ data/nli/full_test.metadata.json
 *.o*
 # Downloaded inputs for the tokenizer analysis
 appendix/tokenizer_analysis/resources/
+llm_eval/*
+canto-xnli-local/
