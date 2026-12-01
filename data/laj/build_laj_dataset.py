@@ -56,7 +56,11 @@ class LabelingConfig:
     min_major_errors: int = 1      # If >= this many Major errors, label=0
     min_semantic_errors: int = 1   # If >= this many semantic errors, label=0
     min_total_errors: int = 1      # If >= this many total errors, label=0
-    
+    # Error types that do not make a sentence unacceptable on its own. A translation can
+    # be wrong yet fluent (e.g. Mistranslation), so spans of these types are ignored
+    # before the thresholds above are applied. Empty = every annotated error counts.
+    acceptable_error_types: frozenset = frozenset()
+
     def __post_init__(self):
         if self.semantic_error_types is None:
             self.semantic_error_types = {
@@ -83,8 +87,11 @@ def compute_label(annotations: Dict[str, Any], config: LabelingConfig) -> int:
     if not annotations or "annotatedSpans" not in annotations:
         return 1
     
-    annotated_spans = annotations["annotatedSpans"]
-    
+    annotated_spans = [
+        span for span in annotations["annotatedSpans"]
+        if span.get("error_type", "") not in config.acceptable_error_types
+    ]
+
     if not annotated_spans:
         return 1
     
@@ -189,9 +196,17 @@ def build_laj_dataset(
 
 
 if __name__ == "__main__":
-    import sys
-    
-    input_file = Path(__file__).parent / "cantonese.jsonl"
-    output_file = Path(__file__).parent / "laj_dataset.jsonl"
+    import argparse
+    from dataclasses import replace
 
-    build_laj_dataset(str(input_file), str(output_file), DEFAULT_CONFIG)
+    parser = argparse.ArgumentParser(description="Build laj_dataset.jsonl from SiniticMTError.")
+    parser.add_argument("--input", default=str(Path(__file__).parent / "cantonese.jsonl"))
+    parser.add_argument("--output", default=str(Path(__file__).parent / "laj_dataset.jsonl"))
+    parser.add_argument(
+        "--acceptable-types", nargs="*", default=[],
+        help="Error types that alone leave an MT sentence acceptable, e.g. Mistranslation Typography",
+    )
+    args = parser.parse_args()
+
+    config = replace(DEFAULT_CONFIG, acceptable_error_types=frozenset(args.acceptable_types))
+    build_laj_dataset(args.input, args.output, config)

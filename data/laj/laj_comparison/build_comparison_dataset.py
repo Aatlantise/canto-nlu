@@ -58,6 +58,12 @@ def build_comparison_dataset(
     random.seed(seed)
     pairs = load_laj_dataset(input_path)
 
+    # A pair only has a correct answer if the MT sentence is unacceptable; pairs whose MT
+    # was labelled acceptable (no counted errors) would have two acceptable sentences.
+    skipped = sorted(sid for sid, recs in pairs.items() if recs[1]["label"] == 1)
+    for sid in skipped:
+        del pairs[sid]
+
     total_pairs = len(pairs)
     label1_count = 0
     label2_count = 0
@@ -68,6 +74,8 @@ def build_comparison_dataset(
         for example_id, source_id in enumerate(sorted(pairs)):
             ref_record, mt_record = pairs[source_id]
             validate_pair([ref_record, mt_record], source_id)
+            if ref_record["label"] != 1:
+                raise ValueError(f"Reference for source_id {source_id} is not labelled acceptable")
 
             if random.random() < 0.5:
                 sentence1 = ref_record["sentence"]
@@ -96,6 +104,7 @@ def build_comparison_dataset(
         f"Label counts do not sum to total pairs: {label1_count} + {label2_count} != {total_pairs}"
     )
 
+    print(f"skipped pairs with an acceptable MT sentence: {len(skipped)}")
     print(f"total number of pairs: {total_pairs}")
     print(f"label 1 count: {label1_count}")
     print(f"label 2 count: {label2_count}")

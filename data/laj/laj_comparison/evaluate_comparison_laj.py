@@ -13,6 +13,8 @@ parser = argparse.ArgumentParser(
 )
 parser.add_argument("model_dir", help="HF hub model name or local checkpoint directory to evaluate", default="./models/yue-monolingual")
 parser.add_argument("--max_length", type=int, default=128, help="Max tokens per sentence (truncated beyond this)")
+parser.add_argument("--data", default="data/laj/laj_comparison/comparison_test.jsonl")
+parser.add_argument("--out", help="Optional JSONL of per-pair scores (for bootstrap CIs and paired tests)")
 args = parser.parse_args()
 
 model_path = args.model_dir
@@ -30,7 +32,7 @@ model.eval()
 tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
 
 pairs = []
-with open("data/laj/laj_comparison/comparison_test.jsonl", "r", encoding="utf-8") as f:
+with open(args.data, "r", encoding="utf-8") as f:
     for line in f:
         line = line.strip()
         if line:
@@ -77,6 +79,7 @@ def mean_pll(pll, num_tokens):
 correct_sum = 0
 correct_mean = 0
 total = 0
+records = []
 
 for pair in tqdm(pairs, desc="Scoring comparison pairs"):
     pll1, n1 = pseudo_log_likelihood(pair["sentence1"])
@@ -87,6 +90,16 @@ for pair in tqdm(pairs, desc="Scoring comparison pairs"):
     total += 1
     correct_sum += prediction_sum == pair["label"]
     correct_mean += prediction_mean == pair["label"]
+    records.append({
+        "id": pair["id"], "source_id": pair["source_id"], "label": pair["label"],
+        "chars1": len(pair["sentence1"]), "chars2": len(pair["sentence2"]),
+        "pll1": pll1, "tokens1": n1, "pll2": pll2, "tokens2": n2,
+        "pred_sum": prediction_sum, "pred_mean": prediction_mean,
+    })
+
+if args.out:
+    with open(args.out, "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
 
 accuracy_sum = correct_sum / total if total else 0.0
 accuracy_mean = correct_mean / total if total else 0.0
