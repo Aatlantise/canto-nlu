@@ -32,3 +32,22 @@ Run `python3 sample_nli.py` (requires `datasets`). It draws 50 `entailment` + 50
 (neutral excluded, fixed seed 42) and writes
 `sample_nli.jsonl` and `nli_sample.csv`: the same 100 examples, one per format, with
 `id` = the source `pairID`.
+
+## Full open-weight evaluation export
+
+The completed open-weight audit used every triplet in the `test` split of
+`hon9kon9ize/yue-all-nli`. Export and unroll it into binary pairs with:
+
+```bash
+python data/nli/export_full_test.py
+```
+
+This creates ignored local files `full_test.jsonl` and
+`full_test.metadata.json`. The metadata records the Hugging Face dataset
+fingerprint, source and output row counts, label counts, and output SHA-256.
+The full export, rather than the 100-row sample, must be passed to those model
+evaluation jobs.
+
+## Artifacts
+* `full_test.jsonl` and `full_test.metadata.json`: generated, ignored artifacts
+  for complete model evaluation.
