@@ -1,5 +1,6 @@
 import argparse
 import json
+from pathlib import Path
 
 import torch
 from transformers import AutoModelForMaskedLM, AutoTokenizer
@@ -8,13 +9,19 @@ from tqdm import tqdm
 parser = argparse.ArgumentParser(
     description="Evaluate a (masked-LM) checkpoint on the comparison LAJ task, "
                  "BLiMP-style: for each sentence pair, predict the sentence with the "
-                 "higher pseudo-log-likelihood as more acceptable. Reports accuracy for both "
-                 "summed PLL and length-normalized (mean per-token) PLL."
+                 "higher length-normalized (mean per-token) pseudo-log-likelihood as more acceptable."
 )
 parser.add_argument("model_dir", help="HF hub model name or local checkpoint directory to evaluate", default="./models/yue-monolingual")
 parser.add_argument("--max_length", type=int, default=128, help="Max tokens per sentence (truncated beyond this)")
 parser.add_argument("--data", default="data/laj/laj_comparison/comparison_test.jsonl")
 parser.add_argument("--out", help="Optional JSONL of per-pair scores (for bootstrap CIs and paired tests)")
+parser.add_argument("--length_controlled", action="store_true",
+                    help="Also report accuracy on the length-controlled subset, where always picking the "
+                         "longer sentence scores 50%% (see data/laj/readme.md). Pairs are matched by id, "
+                         "so the full set is scored once.")
+parser.add_argument("--length_controlled_data",
+                    default=str(Path(__file__).resolve().parent / "comparison_test_length_controlled.jsonl"),
+                    help="The length-controlled subset (built by build_length_controlled.py)")
 args = parser.parse_args()
 
 model_path = args.model_dir
@@ -37,6 +44,18 @@ with open(args.data, "r", encoding="utf-8") as f:
         line = line.strip()
         if line:
             pairs.append(json.loads(line))
+
+controlled_ids = None
+if args.length_controlled:
+    with open(args.length_controlled_data, "r", encoding="utf-8") as f:
+        controlled = [json.loads(line) for line in f if line.strip()]
+    by_id = {p["id"]: p for p in pairs}
+    # The subset must be rows of the evaluated file, not of an older or rebuilt version of it
+    mismatched = [c["id"] for c in controlled if by_id.get(c["id"]) != c]
+    if mismatched:
+        raise ValueError(f"{len(mismatched)} pairs of {args.length_controlled_data} are not in {args.data} "
+                         f"(e.g. id {mismatched[0]}); rebuild it with build_length_controlled.py")
+    controlled_ids = {c["id"] for c in controlled}
 
 
 @torch.no_grad()
@@ -73,36 +92,47 @@ def mean_pll(pll, num_tokens):
     return pll / num_tokens if num_tokens else 0.0
 
 
-# Summed PLL penalizes every extra token, so it favors the shorter sentence; the
-# acceptable sentence is usually the longer one here, and token counts differ by
-# tokenizer. Mean per-token PLL removes that length effect.
-correct_sum = 0
-correct_mean = 0
+# Mean per-token PLL rather than summed: summed PLL penalizes every extra token, so it
+# favors the shorter sentence, and token counts differ by tokenizer.
+correct = 0
 total = 0
 records = []
 
 for pair in tqdm(pairs, desc="Scoring comparison pairs"):
     pll1, n1 = pseudo_log_likelihood(pair["sentence1"])
     pll2, n2 = pseudo_log_likelihood(pair["sentence2"])
-    prediction_sum = 1 if pll1 >= pll2 else 2
-    prediction_mean = 1 if mean_pll(pll1, n1) >= mean_pll(pll2, n2) else 2
+    prediction = 1 if mean_pll(pll1, n1) >= mean_pll(pll2, n2) else 2
 
     total += 1
-    correct_sum += prediction_sum == pair["label"]
-    correct_mean += prediction_mean == pair["label"]
+    correct += prediction == pair["label"]
     records.append({
         "id": pair["id"], "source_id": pair["source_id"], "label": pair["label"],
         "chars1": len(pair["sentence1"]), "chars2": len(pair["sentence2"]),
         "pll1": pll1, "tokens1": n1, "pll2": pll2, "tokens2": n2,
-        "pred_sum": prediction_sum, "pred_mean": prediction_mean,
+        "pred": prediction,
+        **({"length_controlled": pair["id"] in controlled_ids} if controlled_ids is not None else {}),
     })
 
 if args.out:
     with open(args.out, "w", encoding="utf-8") as f:
         f.writelines(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
 
-accuracy_sum = correct_sum / total if total else 0.0
-accuracy_mean = correct_mean / total if total else 0.0
 print(f"Comparison pairs: {total}")
-print(f"Final comparison LAJ Accuracy (summed PLL): {accuracy_sum}")
-print(f"Final comparison LAJ Accuracy (mean per-token PLL): {accuracy_mean}")
+print(f"Final comparison LAJ Accuracy (mean per-token PLL): {correct / total if total else 0.0}")
+
+
+def pick_longer_accuracy(rs):
+    """Length baseline: pick the longer sentence (by characters); a tie counts as a coin flip."""
+    def score(r):
+        longer = 1 if r["chars1"] > r["chars2"] else 2 if r["chars2"] > r["chars1"] else None
+        return 0.5 if longer is None else float(longer == r["label"])
+    return sum(map(score, rs)) / len(rs) if rs else 0.0
+
+
+print(f"Length baseline (pick the longer sentence): {pick_longer_accuracy(records)}")
+if controlled_ids is not None:
+    sub = [r for r in records if r["length_controlled"]]
+    n = len(sub)
+    print(f"Length-controlled pairs: {n}")
+    print(f"Length-controlled LAJ Accuracy (mean per-token PLL): {sum(r['pred'] == r['label'] for r in sub) / n}")
+    print(f"Length-controlled length baseline (pick the longer sentence): {pick_longer_accuracy(sub)}")
